@@ -272,6 +272,41 @@ describe("endpoint_pool_exhausted", () => {
       const { totalDuration } = formatProviderTimeline(chain, mockT);
       expect(totalDuration).toBe(500);
     });
+
+    test("renders raw filtered provider details without treating dynamic text as i18n keys", () => {
+      const chain: ProviderChainItem[] = [
+        {
+          id: 1,
+          name: "provider-a",
+          reason: "initial_selection",
+          timestamp: 0,
+          decisionContext: {
+            totalProviders: 2,
+            enabledProviders: 1,
+            targetType: "claude",
+            groupFilterApplied: false,
+            beforeHealthCheck: 2,
+            afterHealthCheck: 1,
+            priorityLevels: [1],
+            selectedPriority: 1,
+            candidatesAtPriority: [],
+            filteredProviders: [
+              {
+                id: 2,
+                name: "provider-b",
+                reason: "model_not_allowed",
+                details: "不支持模型 gpt-5.4",
+              },
+            ],
+          },
+        },
+      ];
+
+      const { timeline } = formatProviderTimeline(chain, mockT);
+
+      expect(timeline).toContain("provider-b (不支持模型 gpt-5.4)");
+      expect(timeline).not.toContain("filterDetails.不支持模型 gpt-5.4");
+    });
   });
 });
 

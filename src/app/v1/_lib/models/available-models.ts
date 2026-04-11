@@ -18,6 +18,14 @@ import type { ClientFormat } from "../proxy/format-mapper";
 import { checkProviderGroupMatch } from "../proxy/provider-selector";
 
 type ResponseFormat = "openai" | "anthropic" | "gemini" | "codex";
+const ALL_PROVIDER_TYPES: Provider["providerType"][] = [
+  "claude",
+  "claude-auth",
+  "openai-compatible",
+  "codex",
+  "gemini",
+  "gemini-cli",
+];
 
 export interface FetchedModel {
   id: string;
@@ -273,35 +281,10 @@ async function fetchModelsFromProvider(provider: Provider): Promise<FetchedModel
 }
 
 /**
- * 根据客户端格式获取需要决策的 providerType 列表
- */
-export function getProviderTypesForFormat(clientFormat: ClientFormat): Provider["providerType"][] {
-  switch (clientFormat) {
-    case "claude":
-      return ["claude", "claude-auth"];
-    case "openai":
-      // openai 格式需要对 codex 和 openai-compatible 分别决策
-      return ["codex", "openai-compatible"];
-    case "gemini":
-    case "gemini-cli":
-      return ["gemini", "gemini-cli"];
-    case "response":
-      return ["codex"];
-    default: {
-      const _exhaustiveCheck: never = clientFormat;
-      throw new Error(`Unknown client format: ${_exhaustiveCheck}`);
-    }
-  }
-}
-
-/**
  * 获取用户可用的模型列表
  *
- * 决策流程：
- * 1. 根据 clientFormat 确定需要决策的 providerType 列表
- * 2. 对每种 providerType 独立进行完整决策（分组过滤 → 健康检查 → 优先级 → 加权随机）
- * 3. 每种类型选出 1 个最优 provider
- * 4. 聚合这些 provider 的模型列表（去重）
+ * 无论客户端通过哪种接口查询 models，都统一返回当前 key 分组下
+ * 所有已启用 provider 暴露出来的模型集合。
  */
 async function getAvailableModels(
   authState: {
@@ -310,8 +293,12 @@ async function getAvailableModels(
   },
   clientFormat: ClientFormat
 ): Promise<{ models: FetchedModel[]; providerName?: string }> {
-  const providerTypes = getProviderTypesForFormat(clientFormat);
-  return getAvailableModelsByProviderTypes(authState, providerTypes);
+  logger.debug("[AvailableModels] Aggregating models for all provider types", {
+    userId: authState.user.id,
+    clientFormat,
+    providerTypes: ALL_PROVIDER_TYPES,
+  });
+  return getAvailableModelsByProviderTypes(authState, ALL_PROVIDER_TYPES);
 }
 
 /**
@@ -429,9 +416,6 @@ async function getAvailableModelsByProviderTypes(
   };
 }
 
-/**
- * 创建带固定 providerTypes 的模型列表处理函数
- */
 function createFixedProviderTypesModelsHandler(
   providerTypes: Provider["providerType"][],
   endpointName: string
@@ -465,17 +449,11 @@ function createFixedProviderTypesModelsHandler(
   };
 }
 
-/**
- * 处理 /v1/responses/models 请求（只返回 codex 类型）
- */
 export const handleCodexModels = createFixedProviderTypesModelsHandler(
   ["codex"],
   "responses/models"
 );
 
-/**
- * 处理 /v1/chat/completions/models 或 /v1/chat/models 请求（只返回 openai-compatible 类型）
- */
 export const handleOpenAICompatibleModels = createFixedProviderTypesModelsHandler(
   ["openai-compatible"],
   "chat/models"

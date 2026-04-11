@@ -412,6 +412,20 @@ describe("endpoint family -> provider routing matrix", () => {
     expect(provider?.providerType).toBe("openai-compatible");
   });
 
+  test("/v1/messages should never select translation providers when claude is available", async () => {
+    const ProxyProviderResolver = await setupResolverMocks();
+    const session = createSessionStub("/v1/messages", "claude-sonnet-4-20250514");
+    session.getProvidersSnapshot = async () => [
+      createTestProvider(1, "codex"),
+      createTestProvider(2, "openai-compatible"),
+      createTestProvider(3, "claude"),
+    ];
+
+    const { provider } = await (ProxyProviderResolver as any).pickRandomProvider(session, []);
+
+    expect(provider?.providerType).toBe("claude");
+  });
+
   test("/v1/responses should never select openai-compatible when codex is available", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
     const session = createSessionStub("/v1/responses", "codex-mini-latest");

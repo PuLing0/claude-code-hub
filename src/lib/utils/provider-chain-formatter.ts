@@ -222,6 +222,31 @@ function translateCircuitState(state: string | undefined, t: (key: string) => st
   }
 }
 
+const KNOWN_FILTER_DETAIL_KEYS = new Set([
+  "vendor_type_circuit_open",
+  "circuit_open",
+  "circuit_half_open",
+  "rate_limited",
+  "provider_client_restriction",
+  "session_reuse_client_restriction",
+  "blocklist_hit",
+  "allowlist_miss",
+  "detectedClient",
+  "providerAllowlist",
+  "providerBlocklist",
+]);
+
+function resolveFilterDetailsText(
+  details: string,
+  t: (key: string, values?: Record<string, string | number>) => string
+): string {
+  if (!details || !KNOWN_FILTER_DETAIL_KEYS.has(details)) {
+    return details;
+  }
+
+  return t(`filterDetails.${details}`);
+}
+
 function formatTimelineStatusCode(
   item: ProviderChainItem,
   code: number,
@@ -542,9 +567,7 @@ export function formatProviderTimeline(
           const icon =
             f.reason === "circuit_open" ? "⚡" : f.reason === "client_restriction" ? "🚫" : "💰";
           const detailsText = f.details
-            ? t(`filterDetails.${f.details}`) !== `filterDetails.${f.details}`
-              ? t(`filterDetails.${f.details}`)
-              : f.details
+            ? resolveFilterDetailsText(f.details, t)
             : f.reason;
           timeline += `  ${icon} ${f.name} (${detailsText})\n`;
 

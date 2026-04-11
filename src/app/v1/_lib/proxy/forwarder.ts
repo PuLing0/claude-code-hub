@@ -65,7 +65,13 @@ import {
   sanitizeUrl,
 } from "./errors";
 import { ModelRedirector } from "./model-redirector";
+import {
+  isNativeProviderFormatMatch,
+  resolveProviderProtocolRoutingMode,
+} from "./provider-format-capabilities";
+import { applyRequestTranslation } from "./protocol-translation";
 import { ProxyProviderResolver } from "./provider-selector";
+import { rectifyTranslatedRequest } from "./request-rectifier";
 import type { ProxySession } from "./session";
 import { setDeferredStreamingFinalization } from "./stream-finalization";
 import {
@@ -1841,6 +1847,30 @@ export class ProxyForwarder {
       provider.providerType === "claude" || provider.providerType === "claude-auth";
     if (isAnthropicProvider && session.clientRequestsContext1m()) {
       session.setContext1mApplied(true);
+    }
+
+    session.resetRequestPathname();
+    session.setProtocolRoutingMode(
+      isNativeProviderFormatMatch(session.originalFormat, provider)
+        ? "native_passthrough"
+        : "standard"
+    );
+
+    if (!session.getEndpointPolicy().bypassForwarderPreprocessing) {
+      const translated = applyRequestTranslation(session, provider);
+      if (translated) {
+        session.setProtocolRoutingMode(
+          resolveProviderProtocolRoutingMode(session.originalFormat, provider)
+        );
+        const rectified = rectifyTranslatedRequest(session, provider);
+        logger.debug("ProxyForwarder: Request translated to canonical provider format", {
+          providerId: provider.id,
+          originalFormat: session.originalFormat,
+          requestPath: session.requestUrl.pathname,
+          rectified: rectified.applied || undefined,
+          removedFields: rectified.applied ? rectified.removedFields : undefined,
+        });
+      }
     }
 
     // Apply model redirect (if configured) - skip for raw passthrough endpoints
@@ -3657,6 +3687,7 @@ export class ProxyForwarder {
       specialSettings: unknown[];
       originalModelName: string | null;
       originalUrlPathname: string | null;
+      protocolRoutingMode: ProxySession["protocolRoutingMode"];
       currentModelRedirect: {
         providerId: number;
         redirect: NonNullable<ProviderChainItem["modelRedirect"]>;
@@ -3671,6 +3702,7 @@ export class ProxyForwarder {
       specialSettings: unknown[];
       originalModelName: string | null;
       originalUrlPathname: string | null;
+      protocolRoutingMode: ProxySession["protocolRoutingMode"];
       currentModelRedirect: {
         providerId: number;
         redirect: NonNullable<ProviderChainItem["modelRedirect"]>;
@@ -3690,6 +3722,7 @@ export class ProxyForwarder {
     shadowState.specialSettings = [...sourceState.specialSettings];
     shadowState.originalModelName = sourceState.originalModelName;
     shadowState.originalUrlPathname = sourceState.originalUrlPathname;
+    shadowState.protocolRoutingMode = sourceState.protocolRoutingMode;
     shadowState.currentModelRedirect = sourceState.currentModelRedirect
       ? {
           providerId: sourceState.currentModelRedirect.providerId,
@@ -3723,6 +3756,7 @@ export class ProxyForwarder {
       specialSettings: unknown[];
       originalModelName: string | null;
       originalUrlPathname: string | null;
+      protocolRoutingMode: ProxySession["protocolRoutingMode"];
       currentModelRedirect: {
         providerId: number;
         redirect: NonNullable<ProviderChainItem["modelRedirect"]>;
@@ -3733,6 +3767,7 @@ export class ProxyForwarder {
       specialSettings: unknown[];
       originalModelName: string | null;
       originalUrlPathname: string | null;
+      protocolRoutingMode: ProxySession["protocolRoutingMode"];
       currentModelRedirect: {
         providerId: number;
         redirect: NonNullable<ProviderChainItem["modelRedirect"]>;
@@ -3767,6 +3802,7 @@ export class ProxyForwarder {
     targetState.specialSettings = merged;
     targetState.originalModelName = sourceState.originalModelName;
     targetState.originalUrlPathname = sourceState.originalUrlPathname;
+    targetState.protocolRoutingMode = sourceState.protocolRoutingMode;
     targetState.currentModelRedirect = sourceState.currentModelRedirect
       ? {
           providerId: sourceState.currentModelRedirect.providerId,

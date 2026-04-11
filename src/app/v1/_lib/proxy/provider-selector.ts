@@ -14,6 +14,10 @@ import type { ProviderChainItem } from "@/types/message";
 import type { Provider } from "@/types/provider";
 import { isClientAllowedDetailed } from "./client-detector";
 import type { ClientFormat } from "./format-mapper";
+import {
+  isNativeProviderFormatMatch,
+  providerAcceptsClientFormat,
+} from "./provider-format-capabilities";
 import { ProxyResponses } from "./responses";
 import type { ProxySession } from "./session";
 
@@ -106,12 +110,10 @@ function checkProviderGroupMatch(providerGroupTag: string | null, userGroups: st
  * @returns 是否支持该模型（用于调度器筛选）
  */
 function providerSupportsModel(provider: Provider, requestedModel: string): boolean {
-  // 1. 未设置 allowedModels（null 或空数组）：接受任意模型
   if (!provider.allowedModels || provider.allowedModels.length === 0) {
     return true;
   }
 
-  // 2. 设置了 allowedModels：只按原始请求模型做白名单匹配
   return matchesAllowedModelRules(requestedModel, provider.allowedModels);
 }
 
@@ -151,6 +153,26 @@ function checkFormatProviderTypeCompatibility(
     default:
       return true; // 未知格式回退为兼容（不会主动过滤）
   }
+}
+
+function checkProviderFormatCompatibility(format: ClientFormat, provider: Provider): boolean {
+  if (providerAcceptsClientFormat(provider, format)) {
+    return true;
+  }
+
+  return checkFormatProviderTypeCompatibility(format, provider.providerType);
+}
+
+function preferNativeFormatMatches(
+  providers: Provider[],
+  format: ClientFormat | undefined
+): Provider[] {
+  if (!format || providers.length <= 1) {
+    return providers;
+  }
+
+  const nativeMatches = providers.filter((provider) => isNativeProviderFormatMatch(format, provider));
+  return nativeMatches.length > 0 ? nativeMatches : providers;
 }
 
 export class ProxyProviderResolver {
@@ -839,10 +861,7 @@ export class ProxyProviderResolver {
       // 2b. 格式类型匹配（新增）
       // 根据 session.originalFormat 限制候选供应商类型，避免格式错配
       if (session?.originalFormat) {
-        const isFormatCompatible = checkFormatProviderTypeCompatibility(
-          session.originalFormat,
-          provider.providerType
-        );
+        const isFormatCompatible = checkProviderFormatCompatibility(session.originalFormat, provider);
         if (!isFormatCompatible) {
           return false; // 过滤掉格式不兼容的供应商
         }
@@ -884,8 +903,7 @@ export class ProxyProviderResolver {
           reason = "schedule_inactive";
           details = `outside active window ${p.activeTimeStart}-${p.activeTimeEnd}`;
         } else if (
-          session?.originalFormat &&
-          !checkFormatProviderTypeCompatibility(session.originalFormat, p.providerType)
+          session?.originalFormat && !checkProviderFormatCompatibility(session.originalFormat, p)
         ) {
           reason = "format_type_mismatch";
           details = `原始格式 ${session.originalFormat} 与供应商类型 ${p.providerType} 不兼容`;
@@ -985,9 +1003,11 @@ export class ProxyProviderResolver {
       )
     );
 
-    // Step 6: 成本排序 + 加权选择 + 计算概率
-    const totalWeight = topPriorityProviders.reduce((sum, p) => sum + p.weight, 0);
-    context.candidatesAtPriority = topPriorityProviders.map((p) => ({
+    const selectionCandidates = preferNativeFormatMatches(topPriorityProviders, session?.originalFormat);
+
+    // Step 6: 原生协议优先 + 成本排序 + 加权选择 + 计算概率
+    const totalWeight = selectionCandidates.reduce((sum, p) => sum + p.weight, 0);
+    context.candidatesAtPriority = selectionCandidates.map((p) => ({
       id: p.id,
       name: p.name,
       weight: p.weight,
@@ -995,7 +1015,7 @@ export class ProxyProviderResolver {
       probability: totalWeight > 0 ? p.weight / totalWeight : 0,
     }));
 
-    const selected = ProxyProviderResolver.selectOptimal(topPriorityProviders);
+    const selected = ProxyProviderResolver.selectOptimal(selectionCandidates);
 
     // 详细的选择日志
     logger.info("ProviderSelector: Selection decision", {
@@ -1009,6 +1029,7 @@ export class ProxyProviderResolver {
       filteredOut: filteredOut.map((p) => p.name),
       topPriorityLevel: context.selectedPriority,
       topPriorityCandidates: context.candidatesAtPriority,
+      nativeFormatPreferred: selectionCandidates.length !== topPriorityProviders.length,
       selected: {
         name: selected.name,
         id: selected.id,

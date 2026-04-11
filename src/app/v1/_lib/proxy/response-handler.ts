@@ -37,6 +37,15 @@ import type { LongContextPricingSpecialSetting } from "@/types/special-settings"
 import { GeminiAdapter } from "../gemini/adapter";
 import type { GeminiResponse } from "../gemini/types";
 import { isClientAbortError, isTransportError } from "./errors";
+import {
+  getProviderCanonicalFormat,
+  isNativeProviderFormatMatch,
+  isProviderTranslationEnabled,
+} from "./provider-format-capabilities";
+import {
+  createTranslatedResponseStream,
+  translateNonStreamResponseBody,
+} from "./protocol-translation";
 import type { ProxySession } from "./session";
 import { consumeDeferredStreamingFinalization } from "./stream-finalization";
 
@@ -776,152 +785,164 @@ export class ProxyResponseHandler {
     const statusCode = response.status;
 
     let finalResponse = response;
+    const canonicalFormat = getProviderCanonicalFormat(provider);
+    const isNativePassthrough = isNativeProviderFormatMatch(session.originalFormat, provider);
 
-    // --- GEMINI HANDLING ---
-    if (provider.providerType === "gemini" || provider.providerType === "gemini-cli") {
-      // 判断是否需要透传（客户端和提供商格式都必须是 Gemini）
-      const isGeminiPassthrough =
-        (session.originalFormat === "gemini" || session.originalFormat === "gemini-cli") &&
-        (provider.providerType === "gemini" || provider.providerType === "gemini-cli");
-
-      if (isGeminiPassthrough) {
-        logger.debug(
-          "[ResponseHandler] Gemini non-stream passthrough (clone for stats, return original)",
-          {
-            originalFormat: session.originalFormat,
-            providerType: provider.providerType,
-            model: session.request.model,
-            statusCode: response.status,
-            reason: "Client receives untouched response, stats read from clone",
-          }
+    if (
+      isProviderTranslationEnabled(provider) &&
+      canonicalFormat !== session.originalFormat
+    ) {
+      try {
+        const responseForTransform = response.clone();
+        const responseText = await responseForTransform.text();
+        const translatedBody = translateNonStreamResponseBody(
+          canonicalFormat,
+          session.originalFormat,
+          responseText
         );
+        const translatedHeaders = cleanResponseHeaders(response.headers);
+        translatedHeaders.set("content-type", "application/json");
+        finalResponse = new Response(translatedBody, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: translatedHeaders,
+        });
+      } catch (error) {
+        logger.error("[ResponseHandler] Failed to translate non-stream response:", error);
+      }
+    }
 
-        const responseForStats = response.clone();
-        const statusCode = response.status;
+    if (isNativePassthrough) {
+      logger.debug(
+        "[ResponseHandler] Native non-stream passthrough (clone for stats, return original)",
+        {
+          originalFormat: session.originalFormat,
+          providerType: provider.providerType,
+          protocolRoutingMode: session.getProtocolRoutingMode(),
+          model: session.request.model,
+          statusCode: response.status,
+          reason: "Client receives untouched response, stats read from clone",
+        }
+      );
 
-        const taskId = `non-stream-passthrough-${messageContext?.id || `unknown-${Date.now()}`}`;
-        const statsPromise = (async () => {
-          try {
-            const responseText = await responseForStats.text();
+      const responseForStats = response.clone();
+      const statusCode = response.status;
 
-            const sessionWithCleanup = session as typeof session & {
-              clearResponseTimeout?: () => void;
-            };
-            if (sessionWithCleanup.clearResponseTimeout) {
-              sessionWithCleanup.clearResponseTimeout();
-            }
+      const taskId = `non-stream-passthrough-${messageContext?.id || `unknown-${Date.now()}`}`;
+      const statsPromise = (async () => {
+        try {
+          const responseText = await responseForStats.text();
 
-            // 存储响应体到 Redis（5分钟过期）
-            if (session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
-              void SessionManager.storeSessionResponse(
-                session.sessionId,
-                responseText,
-                session.requestSequence
-              ).catch((err) => {
-                logger.error("[ResponseHandler] Failed to store response:", err);
-              });
-            }
+          const sessionWithCleanup = session as typeof session & {
+            clearResponseTimeout?: () => void;
+          };
+          if (sessionWithCleanup.clearResponseTimeout) {
+            sessionWithCleanup.clearResponseTimeout();
+          }
 
-            // 非200状态码处理：解析错误响应并计入熔断器
-            let errorMessageForFinalize: string | undefined;
-            if (statusCode >= 400) {
-              const detected = detectUpstreamErrorFromSseOrJsonText(responseText);
-              errorMessageForFinalize = detected.isError ? detected.code : `HTTP ${statusCode}`;
+          if (session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
+            void SessionManager.storeSessionResponse(
+              session.sessionId,
+              responseText,
+              session.requestSequence
+            ).catch((err) => {
+              logger.error("[ResponseHandler] Failed to store response:", err);
+            });
+          }
 
-              // 计入熔断器
-              if (session.getEndpointPolicy().allowCircuitBreakerAccounting) {
-                try {
-                  const { recordFailure } = await import("@/lib/circuit-breaker");
-                  await recordFailure(provider.id, new Error(errorMessageForFinalize));
-                } catch (cbError) {
-                  logger.warn(
-                    "ResponseHandler: Failed to record non-200 error in circuit breaker (passthrough)",
-                    {
-                      providerId: provider.id,
-                      error: cbError,
-                    }
-                  );
-                }
+          let errorMessageForFinalize: string | undefined;
+          if (statusCode >= 400) {
+            const detected = detectUpstreamErrorFromSseOrJsonText(responseText);
+            errorMessageForFinalize = detected.isError ? detected.code : `HTTP ${statusCode}`;
+
+            if (session.getEndpointPolicy().allowCircuitBreakerAccounting) {
+              try {
+                const { recordFailure } = await import("@/lib/circuit-breaker");
+                await recordFailure(provider.id, new Error(errorMessageForFinalize));
+              } catch (cbError) {
+                logger.warn(
+                  "ResponseHandler: Failed to record non-200 error in circuit breaker (passthrough)",
+                  {
+                    providerId: provider.id,
+                    error: cbError,
+                  }
+                );
               }
-
-              // 记录到决策链
-              session.addProviderToChain(provider, {
-                reason: "retry_failed",
-                attemptNumber: 1,
-                statusCode: statusCode,
-                errorMessage: errorMessageForFinalize,
-              });
             }
 
-            // 使用共享的统计处理方法
-            const duration = Date.now() - session.startTime;
-            const finalizedUsage = await finalizeRequestStats(
-              session,
-              responseText,
-              statusCode,
-              duration,
-              errorMessageForFinalize
-            );
-
-            emitLangfuseTrace(session, {
-              responseHeaders: response.headers,
-              responseText,
-              usageMetrics: finalizedUsage,
-              costUsd: undefined,
-              statusCode,
-              durationMs: duration,
-              isStreaming: false,
+            session.addProviderToChain(provider, {
+              reason: "retry_failed",
+              attemptNumber: 1,
+              statusCode: statusCode,
               errorMessage: errorMessageForFinalize,
             });
-          } catch (error) {
-            if (!isClientAbortError(error as Error)) {
-              logger.error(
-                "[ResponseHandler] Gemini non-stream passthrough stats task failed:",
-                error
-              );
-            }
-          } finally {
-            AsyncTaskManager.cleanup(taskId);
           }
-        })();
 
-        AsyncTaskManager.register(taskId, statsPromise, "non-stream-passthrough-stats");
-        statsPromise.catch((error) => {
-          logger.error(
-            "[ResponseHandler] Gemini non-stream passthrough stats task uncaught error:",
-            error
-          );
-        });
-
-        return response;
-      } else {
-        // ❌ 需要转换：客户端不是 Gemini 格式（如 OpenAI/Claude）
-        try {
-          const responseForTransform = response.clone();
-          const responseText = await responseForTransform.text();
-          const responseData = JSON.parse(responseText) as GeminiResponse;
-
-          const transformed = GeminiAdapter.transformResponse(responseData, false);
-
-          logger.debug(
-            "[ResponseHandler] Transformed Gemini non-stream response to client format",
-            {
-              originalFormat: session.originalFormat,
-              providerType: provider.providerType,
-              model: session.request.model,
-            }
+          const duration = Date.now() - session.startTime;
+          const finalizedUsage = await finalizeRequestStats(
+            session,
+            responseText,
+            statusCode,
+            duration,
+            errorMessageForFinalize
           );
 
-          // ⭐ 清理传输 headers（body 已从流转为 JSON 字符串）
-          finalResponse = new Response(JSON.stringify(transformed), {
-            status: response.status,
-            statusText: response.statusText,
-            headers: cleanResponseHeaders(response.headers),
+          emitLangfuseTrace(session, {
+            responseHeaders: response.headers,
+            responseText,
+            usageMetrics: finalizedUsage,
+            costUsd: undefined,
+            statusCode,
+            durationMs: duration,
+            isStreaming: false,
+            errorMessage: errorMessageForFinalize,
           });
         } catch (error) {
-          logger.error("[ResponseHandler] Failed to transform Gemini non-stream response:", error);
-          finalResponse = response;
+          if (!isClientAbortError(error as Error)) {
+            logger.error(
+              "[ResponseHandler] Native non-stream passthrough stats task failed:",
+              error
+            );
+          }
+        } finally {
+          AsyncTaskManager.cleanup(taskId);
         }
+      })();
+
+      AsyncTaskManager.register(taskId, statsPromise, "non-stream-passthrough-stats");
+      statsPromise.catch((error) => {
+        logger.error(
+          "[ResponseHandler] Native non-stream passthrough stats task uncaught error:",
+          error
+        );
+      });
+
+      return response;
+    }
+
+    if (provider.providerType === "gemini" || provider.providerType === "gemini-cli") {
+      try {
+        const responseForTransform = response.clone();
+        const responseText = await responseForTransform.text();
+        const responseData = JSON.parse(responseText) as GeminiResponse;
+
+        const transformed = GeminiAdapter.transformResponse(responseData, false);
+
+        logger.debug("[ResponseHandler] Transformed Gemini non-stream response to client format", {
+          originalFormat: session.originalFormat,
+          providerType: provider.providerType,
+          model: session.request.model,
+        });
+
+        // ⭐ 清理传输 headers（body 已从流转为 JSON 字符串）
+        finalResponse = new Response(JSON.stringify(transformed), {
+          status: response.status,
+          statusText: response.statusText,
+          headers: cleanResponseHeaders(response.headers),
+        });
+      } catch (error) {
+        logger.error("[ResponseHandler] Failed to transform Gemini non-stream response:", error);
+        finalResponse = response;
       }
     }
 
@@ -1366,38 +1387,42 @@ export class ProxyResponseHandler {
       return response;
     }
 
+    const canonicalFormat = getProviderCanonicalFormat(provider);
+    const isNativePassthrough = isNativeProviderFormatMatch(session.originalFormat, provider);
     let processedStream: ReadableStream<Uint8Array> = response.body;
 
-    // --- GEMINI STREAM HANDLING ---
-    if (provider.providerType === "gemini" || provider.providerType === "gemini-cli") {
-      // 判断是否需要透传（客户端和提供商格式都必须是 Gemini）
-      const isGeminiPassthrough =
-        (session.originalFormat === "gemini" || session.originalFormat === "gemini-cli") &&
-        (provider.providerType === "gemini" || provider.providerType === "gemini-cli");
+    if (
+      isProviderTranslationEnabled(provider) &&
+      canonicalFormat !== session.originalFormat
+    ) {
+      processedStream = createTranslatedResponseStream(
+        canonicalFormat,
+        session.originalFormat,
+        response
+      );
+    }
 
-      if (isGeminiPassthrough) {
-        // 完全透传：clone 用于后台统计，返回原始 response
-        logger.debug(
-          "[ResponseHandler] Gemini stream passthrough (clone for stats, return original)",
-          {
-            originalFormat: session.originalFormat,
-            providerType: provider.providerType,
-            model: session.request.model,
-            statusCode: response.status,
-            reason: "Client receives untouched response, stats read from clone",
-          }
-        );
+    if (isNativePassthrough) {
+      // 完全透传：clone 用于后台统计，返回原始 response
+      logger.debug("[ResponseHandler] Native stream passthrough (clone for stats, return original)", {
+        originalFormat: session.originalFormat,
+        providerType: provider.providerType,
+        protocolRoutingMode: session.getProtocolRoutingMode(),
+        model: session.request.model,
+        statusCode: response.status,
+        reason: "Client receives untouched response, stats read from clone",
+      });
 
-        // 注意：不要在“仅收到响应头”时清除首字节超时。
-        // 背景：部分上游可能会快速返回 200 + SSE headers，但随后长时间不发送任何 body 数据。
-        // 若在 headers 阶段就 clearResponseTimeout，会导致首字节超时失效，客户端与服务端都会表现为一直“请求中”。
-        // 透传场景下，我们在后台 stats 读取到第一块数据时再清除超时（与非透传路径口径一致）。
+      // 注意：不要在“仅收到响应头”时清除首字节超时。
+      // 背景：部分上游可能会快速返回 200 + SSE headers，但随后长时间不发送任何 body 数据。
+      // 若在 headers 阶段就 clearResponseTimeout，会导致首字节超时失效，客户端与服务端都会表现为一直“请求中”。
+      // 透传场景下，我们在后台 stats 读取到第一块数据时再清除超时（与非透传路径口径一致）。
 
-        const responseForStats = response.clone();
-        const statusCode = response.status;
+      const responseForStats = response.clone();
+      const statusCode = response.status;
 
-        const taskId = `stream-passthrough-${messageContext.id}`;
-        const statsPromise = (async () => {
+      const taskId = `stream-passthrough-${messageContext.id}`;
+      const statsPromise = (async () => {
           const sessionWithCleanup = session as typeof session & {
             clearResponseTimeout?: () => void;
           };
@@ -1526,7 +1551,7 @@ export class ProxyResponseHandler {
             clearIdleTimer();
             idleTimeoutId = setTimeout(() => {
               abortReason = "STREAM_IDLE_TIMEOUT";
-              logger.warn("[ResponseHandler] Gemini passthrough streaming idle timeout triggered", {
+              logger.warn("[ResponseHandler] Native passthrough streaming idle timeout triggered", {
                 taskId,
                 providerId: provider.id,
                 providerName: provider.name,
@@ -1553,7 +1578,7 @@ export class ProxyResponseHandler {
             responseTimeoutCleared = true;
             if (firstChunkSize != null) {
               logger.debug(
-                "[ResponseHandler] Gemini passthrough: First chunk received, response timeout cleared",
+                "[ResponseHandler] Native passthrough: First chunk received, response timeout cleared",
                 {
                   taskId,
                   providerId: provider.id,
@@ -1708,7 +1733,7 @@ export class ProxyResponseHandler {
                     : "STREAM_PROCESSING_ERROR");
 
             // 透传的 stats 任务失败时，必须尽量落库并结束追踪，避免请求长期停留在“requesting”
-            logger.error("[ResponseHandler] Gemini passthrough stats task failed", {
+            logger.error("[ResponseHandler] Native passthrough stats task failed", {
               taskId,
               providerId: provider.id,
               providerName: provider.name,
@@ -1771,7 +1796,7 @@ export class ProxyResponseHandler {
               }
             } catch (e) {
               logger.warn(
-                "[ResponseHandler] Gemini passthrough: Failed to clear response timeout",
+                "[ResponseHandler] Native passthrough: Failed to clear response timeout",
                 {
                   taskId,
                   providerId: provider.id,
@@ -1786,7 +1811,7 @@ export class ProxyResponseHandler {
               if (cancelPromise) {
                 cancelPromise.catch((err) => {
                   logger.warn(
-                    "[ResponseHandler] Gemini passthrough: Failed to cancel stats reader",
+                    "[ResponseHandler] Native passthrough: Failed to cancel stats reader",
                     {
                       taskId,
                       providerId: provider.id,
@@ -1797,7 +1822,7 @@ export class ProxyResponseHandler {
                 });
               }
             } catch (e) {
-              logger.warn("[ResponseHandler] Gemini passthrough: Failed to cancel stats reader", {
+              logger.warn("[ResponseHandler] Native passthrough: Failed to cancel stats reader", {
                 taskId,
                 providerId: provider.id,
                 providerName: provider.name,
@@ -1808,7 +1833,7 @@ export class ProxyResponseHandler {
               // 取消 reader lock
               reader?.releaseLock();
             } catch (e) {
-              logger.warn("[ResponseHandler] Gemini passthrough: Failed to release reader lock", {
+              logger.warn("[ResponseHandler] Native passthrough: Failed to release reader lock", {
                 taskId,
                 providerId: provider.id,
                 providerName: provider.name,
@@ -1817,63 +1842,63 @@ export class ProxyResponseHandler {
             }
             AsyncTaskManager.cleanup(taskId);
           }
-        })();
+      })();
 
-        AsyncTaskManager.register(taskId, statsPromise, "stream-passthrough-stats");
-        statsPromise.catch((error) => {
-          logger.error("[ResponseHandler] Gemini passthrough stats task uncaught error:", error);
-        });
+      AsyncTaskManager.register(taskId, statsPromise, "stream-passthrough-stats");
+      statsPromise.catch((error) => {
+        logger.error("[ResponseHandler] Native passthrough stats task uncaught error:", error);
+      });
 
-        return response;
-      } else {
-        // ❌ 需要转换：客户端不是 Gemini 格式（如 OpenAI/Claude）
-        logger.debug("[ResponseHandler] Transforming Gemini stream to client format", {
-          originalFormat: session.originalFormat,
-          providerType: provider.providerType,
-          model: session.request.model,
-        });
+      return response;
+    }
 
-        let buffer = "";
-        const transformStream = new TransformStream<Uint8Array, Uint8Array>({
-          transform(chunk, controller) {
-            const decoder = new TextDecoder();
-            const text = decoder.decode(chunk, { stream: true });
-            buffer += text;
+    if (provider.providerType === "gemini" || provider.providerType === "gemini-cli") {
+      logger.debug("[ResponseHandler] Transforming Gemini stream to client format", {
+        originalFormat: session.originalFormat,
+        providerType: provider.providerType,
+        model: session.request.model,
+      });
 
-            const lines = buffer.split("\n");
-            // Keep the last line in buffer as it might be incomplete
-            buffer = lines.pop() || "";
+      let buffer = "";
+      const transformStream = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          const decoder = new TextDecoder();
+          const text = decoder.decode(chunk, { stream: true });
+          buffer += text;
 
-            for (const line of lines) {
-              const trimmedLine = line.trim();
-              if (trimmedLine.startsWith("data:")) {
-                const jsonStr = trimmedLine.slice(5).trim();
-                if (!jsonStr) continue;
-                try {
-                  const geminiResponse = JSON.parse(jsonStr) as GeminiResponse;
-                  const openAIChunk = GeminiAdapter.transformResponse(geminiResponse, true);
-                  const output = `data: ${JSON.stringify(openAIChunk)}\n\n`;
-                  controller.enqueue(new TextEncoder().encode(output));
-                } catch {
-                  // Ignore parse errors
-                }
-              }
-            }
-          },
-          flush(controller) {
-            if (buffer.trim().startsWith("data:")) {
+          const lines = buffer.split("\n");
+          // Keep the last line in buffer as it might be incomplete
+          buffer = lines.pop() || "";
+
+          for (const line of lines) {
+            const trimmedLine = line.trim();
+            if (trimmedLine.startsWith("data:")) {
+              const jsonStr = trimmedLine.slice(5).trim();
+              if (!jsonStr) continue;
               try {
-                const jsonStr = buffer.trim().slice(5).trim();
                 const geminiResponse = JSON.parse(jsonStr) as GeminiResponse;
                 const openAIChunk = GeminiAdapter.transformResponse(geminiResponse, true);
                 const output = `data: ${JSON.stringify(openAIChunk)}\n\n`;
                 controller.enqueue(new TextEncoder().encode(output));
-              } catch {}
+              } catch {
+                // Ignore parse errors
+              }
             }
-          },
-        });
-        processedStream = response.body.pipeThrough(transformStream);
-      }
+          }
+        },
+        flush(controller) {
+          if (buffer.trim().startsWith("data:")) {
+            try {
+              const jsonStr = buffer.trim().slice(5).trim();
+              const geminiResponse = JSON.parse(jsonStr) as GeminiResponse;
+              const openAIChunk = GeminiAdapter.transformResponse(geminiResponse, true);
+              const output = `data: ${JSON.stringify(openAIChunk)}\n\n`;
+              controller.enqueue(new TextEncoder().encode(output));
+            } catch {}
+          }
+        },
+      });
+      processedStream = response.body.pipeThrough(transformStream);
     }
 
     // ⭐ 使用 TransformStream 包装流，以便在 idle timeout 时能关闭客户端流

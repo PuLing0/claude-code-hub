@@ -28,22 +28,38 @@ export async function handleProxyRequest(c: Context): Promise<Response> {
       session.setHighConcurrencyModeEnabled(false);
     }
 
+    const requestBody = session.request.message as Record<string, unknown>;
+
     // 自动检测请求格式（端点优先，请求体补充）
     if (session.originalFormat === "claude") {
       // 第一步：尝试端点检测（优先级最高，最准确）
       const endpointFormat = detectFormatByEndpoint(session.requestUrl.pathname);
 
       if (endpointFormat) {
-        session.setOriginalFormat(endpointFormat);
-        logger.debug("[ProxyHandler] Detected format by endpoint", {
-          endpoint: session.requestUrl.pathname,
-          format: endpointFormat,
-        });
+        // 兼容某些客户端把 Claude/OpenAI 风格 body 发到 /v1/responses。
+        // 这类请求如果没有 input 字段，继续按 response 处理只会把原始 body 透传给上游。
+        if (
+          endpointFormat === "response" &&
+          !Array.isArray(requestBody.input) &&
+          (Array.isArray(requestBody.messages) || Array.isArray(requestBody.system))
+        ) {
+          const detectedFormat = detectClientFormat(requestBody);
+          session.setOriginalFormat(detectedFormat);
+          logger.debug("[ProxyHandler] Overrode response endpoint format by request body shape", {
+            endpoint: session.requestUrl.pathname,
+            endpointFormat,
+            detectedFormat,
+          });
+        } else {
+          session.setOriginalFormat(endpointFormat);
+          logger.debug("[ProxyHandler] Detected format by endpoint", {
+            endpoint: session.requestUrl.pathname,
+            format: endpointFormat,
+          });
+        }
       } else {
         // 第二步：降级到请求体检测（作为 fallback）
-        const detectedFormat = detectClientFormat(
-          session.request.message as Record<string, unknown>
-        );
+        const detectedFormat = detectClientFormat(requestBody);
         session.setOriginalFormat(detectedFormat);
 
         if (detectedFormat !== "claude") {

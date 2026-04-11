@@ -764,6 +764,45 @@ export function isTransportError(error: Error): boolean {
   return false;
 }
 
+function extractUpstreamErrorType(parsed: unknown): string | null {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+
+  const record = parsed as Record<string, unknown>;
+
+  if (typeof record.type === "string" && record.type !== "error") {
+    return record.type;
+  }
+
+  if (record.error && typeof record.error === "object" && !Array.isArray(record.error)) {
+    const errorRecord = record.error as Record<string, unknown>;
+    if (typeof errorRecord.type === "string") {
+      return errorRecord.type;
+    }
+  }
+
+  return null;
+}
+
+function isUpstreamInvalidRequestError(error: Error): boolean {
+  if (!(error instanceof ProxyError)) {
+    return false;
+  }
+
+  if (error.statusCode !== 400 && error.statusCode !== 422) {
+    return false;
+  }
+
+  const parsedType = extractUpstreamErrorType(error.upstreamError?.parsed);
+  if (parsedType === "invalid_request_error") {
+    return true;
+  }
+
+  const body = error.upstreamError?.body ?? "";
+  return /"type"\s*:\s*"invalid_request_error"/i.test(body);
+}
+
 /**
  * 限流错误类 - 携带详细的限流上下文信息
  *
@@ -916,27 +955,32 @@ export async function categorizeErrorAsync(error: Error): Promise<ErrorCategory>
     return ErrorCategory.SYSTEM_ERROR;
   }
 
-  // 优先级 2: 不可重试的客户端输入错误检测（白名单模式）
+  // 优先级 2: 上游显式 invalid_request_error（400/422）应视为不可重试客户端错误
+  if (isUpstreamInvalidRequestError(error)) {
+    return ErrorCategory.NON_RETRYABLE_CLIENT_ERROR;
+  }
+
+  // 优先级 3: 不可重试的客户端输入错误检测（白名单模式）
   // 使用异步版本确保错误规则已加载
   if (await isNonRetryableClientErrorAsync(error)) {
     return ErrorCategory.NON_RETRYABLE_CLIENT_ERROR; // 客户端输入错误
   }
 
-  // 优先级 3: ProxyError = HTTP 错误（4xx 或 5xx）
+  // 优先级 4: ProxyError = HTTP 错误（4xx 或 5xx）
   if (error instanceof ProxyError) {
-    // 优先级 3.1: 404 错误特殊处理 - 不计入熔断器，仅触发故障切换
+    // 优先级 4.1: 404 错误特殊处理 - 不计入熔断器，仅触发故障切换
     if (error.statusCode === 404) {
       return ErrorCategory.RESOURCE_NOT_FOUND; // 上游资源不存在
     }
     return ErrorCategory.PROVIDER_ERROR; // 其他 HTTP 错误都是供应商问题
   }
 
-  // 优先级 3.2: 空响应错误 - 计入熔断器 + 触发故障切换
+  // 优先级 4.2: 空响应错误 - 计入熔断器 + 触发故障切换
   if (error instanceof EmptyResponseError) {
     return ErrorCategory.PROVIDER_ERROR; // 空响应视为供应商问题
   }
 
-  // 优先级 4: 其他所有错误都是系统错误
+  // 优先级 5: 其他所有错误都是系统错误
   // 包括：
   // - TypeError: fetch failed (网络层错误)
   // - ENOTFOUND: DNS 解析失败

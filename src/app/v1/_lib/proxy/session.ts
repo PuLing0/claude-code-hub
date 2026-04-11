@@ -20,6 +20,7 @@ import { isCountTokensEndpointPath } from "./endpoint-paths";
 import { type EndpointPolicy, resolveEndpointPolicy } from "./endpoint-policy";
 import { ProxyError } from "./errors";
 import type { ClientFormat } from "./format-mapper";
+import type { ProviderProtocolRoutingMode } from "./provider-format-capabilities";
 
 export interface AuthState {
   user: User | null;
@@ -58,6 +59,7 @@ export class ProxySession {
   readonly startTime: number;
   readonly method: string;
   requestUrl: URL; // 非 readonly，允许模型重定向修改 Gemini URL 路径
+  private readonly initialRequestPathname: string;
   readonly headers: Headers;
   // 原始 headers 的副本，用于检测过滤器修改
   private readonly originalHeaders: Headers;
@@ -89,6 +91,7 @@ export class ProxySession {
   // 请求格式追踪：记录原始请求格式和供应商类型
   originalFormat: ClientFormat = "claude";
   providerType: ProviderType | null = null;
+  protocolRoutingMode: ProviderProtocolRoutingMode | "standard" = "standard";
 
   private readonly endpointPolicy: EndpointPolicy;
 
@@ -169,6 +172,7 @@ export class ProxySession {
     this.startTime = init.startTime;
     this.method = init.method;
     this.requestUrl = init.requestUrl;
+    this.initialRequestPathname = init.requestUrl.pathname;
     this.headers = init.headers;
     this.originalHeaders = new Headers(init.headers); // 原始 headers 的副本，用于检测过滤器修改
     this.headerLog = init.headerLog;
@@ -339,6 +343,14 @@ export class ProxySession {
    */
   setOriginalFormat(format: ClientFormat): void {
     this.originalFormat = format;
+  }
+
+  setProtocolRoutingMode(mode: ProviderProtocolRoutingMode | "standard"): void {
+    this.protocolRoutingMode = mode;
+  }
+
+  getProtocolRoutingMode(): ProviderProtocolRoutingMode | "standard" {
+    return this.protocolRoutingMode;
   }
 
   setMessageContext(context: MessageContext | null): void {
@@ -644,6 +656,18 @@ export class ProxySession {
     } catch {
       return null;
     }
+  }
+
+  getInitialRequestPathname(): string {
+    return this.initialRequestPathname;
+  }
+
+  resetRequestPathname(): void {
+    this.requestUrl.pathname = this.initialRequestPathname;
+  }
+
+  setRequestPathname(pathname: string): void {
+    this.requestUrl.pathname = pathname;
   }
 
   /**

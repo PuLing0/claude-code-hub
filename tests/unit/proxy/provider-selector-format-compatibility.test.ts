@@ -59,12 +59,12 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
     return ProxyProviderResolver;
   }
 
-  test("openai format rejects claude provider, selects openai-compatible", async () => {
+  test("openai format keeps claude provider compatible, but prefers native openai-compatible", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
 
-    const incompatible = createProvider(1, "claude");
+    const compatibleViaTranslation = createProvider(1, "claude");
     const compatible = createProvider(2, "openai-compatible");
-    const session = createSessionStub("openai", [incompatible, compatible], "gpt-4o");
+    const session = createSessionStub("openai", [compatibleViaTranslation, compatible], "gpt-4o");
 
     const { provider, context } = await (ProxyProviderResolver as any).pickRandomProvider(
       session,
@@ -73,21 +73,17 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
 
     expect(provider?.id).toBe(2);
     expect(provider?.providerType).toBe("openai-compatible");
-
-    const mismatch = context.filteredProviders.find(
-      (fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch"
-    );
-    expect(mismatch).toBeDefined();
-    expect(mismatch.details).toContain("openai");
-    expect(mismatch.details).toContain("claude");
+    expect(
+      context.filteredProviders.find((fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch")
+    ).toBeUndefined();
   });
 
-  test("openai format rejects codex provider, selects openai-compatible", async () => {
+  test("openai format keeps codex provider compatible, but prefers native openai-compatible", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
 
-    const incompatible = createProvider(1, "codex");
+    const translatable = createProvider(1, "codex");
     const compatible = createProvider(2, "openai-compatible");
-    const session = createSessionStub("openai", [incompatible, compatible], "gpt-4o");
+    const session = createSessionStub("openai", [translatable, compatible], "gpt-4o");
 
     const { provider, context } = await (ProxyProviderResolver as any).pickRandomProvider(
       session,
@@ -96,19 +92,21 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
 
     expect(provider?.id).toBe(2);
     expect(provider?.providerType).toBe("openai-compatible");
-
-    const mismatch = context.filteredProviders.find(
-      (fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch"
-    );
-    expect(mismatch).toBeDefined();
+    expect(
+      context.filteredProviders.find((fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch")
+    ).toBeUndefined();
   });
 
-  test("response format rejects openai-compatible provider, selects codex", async () => {
+  test("response format keeps openai-compatible provider compatible, but prefers native codex", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
 
-    const incompatible = createProvider(1, "openai-compatible");
+    const compatibleViaTranslation = createProvider(1, "openai-compatible");
     const compatible = createProvider(2, "codex");
-    const session = createSessionStub("response", [incompatible, compatible], "codex-mini-latest");
+    const session = createSessionStub(
+      "response",
+      [compatibleViaTranslation, compatible],
+      "codex-mini-latest"
+    );
 
     const { provider, context } = await (ProxyProviderResolver as any).pickRandomProvider(
       session,
@@ -117,21 +115,21 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
 
     expect(provider?.id).toBe(2);
     expect(provider?.providerType).toBe("codex");
-
-    const mismatch = context.filteredProviders.find(
-      (fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch"
-    );
-    expect(mismatch).toBeDefined();
-    expect(mismatch.details).toContain("response");
-    expect(mismatch.details).toContain("openai-compatible");
+    expect(
+      context.filteredProviders.find((fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch")
+    ).toBeUndefined();
   });
 
-  test("response format rejects claude provider, selects codex", async () => {
+  test("response format keeps claude provider compatible, but prefers native codex", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
 
-    const incompatible = createProvider(1, "claude");
+    const compatibleViaTranslation = createProvider(1, "claude");
     const compatible = createProvider(2, "codex");
-    const session = createSessionStub("response", [incompatible, compatible], "codex-mini-latest");
+    const session = createSessionStub(
+      "response",
+      [compatibleViaTranslation, compatible],
+      "codex-mini-latest"
+    );
 
     const { provider, context } = await (ProxyProviderResolver as any).pickRandomProvider(
       session,
@@ -140,21 +138,19 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
 
     expect(provider?.id).toBe(2);
     expect(provider?.providerType).toBe("codex");
-
-    const mismatch = context.filteredProviders.find(
-      (fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch"
-    );
-    expect(mismatch).toBeDefined();
+    expect(
+      context.filteredProviders.find((fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch")
+    ).toBeUndefined();
   });
 
-  test("claude format rejects openai-compatible provider, selects claude", async () => {
+  test("claude format keeps openai-compatible provider compatible, but prefers native claude", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
 
-    const incompatible = createProvider(1, "openai-compatible");
+    const compatibleViaTranslation = createProvider(1, "openai-compatible");
     const compatible = createProvider(2, "claude");
     const session = createSessionStub(
       "claude",
-      [incompatible, compatible],
+      [compatibleViaTranslation, compatible],
       "claude-sonnet-4-20250514"
     );
 
@@ -165,23 +161,19 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
 
     expect(provider?.id).toBe(2);
     expect(provider?.providerType).toBe("claude");
-
-    const mismatch = context.filteredProviders.find(
-      (fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch"
-    );
-    expect(mismatch).toBeDefined();
-    expect(mismatch.details).toContain("claude");
-    expect(mismatch.details).toContain("openai-compatible");
+    expect(
+      context.filteredProviders.find((fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch")
+    ).toBeUndefined();
   });
 
-  test("claude format accepts claude-auth provider", async () => {
+  test("claude format keeps codex provider compatible, but prefers native claude", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
 
-    const incompatible = createProvider(1, "codex");
+    const compatibleViaTranslation = createProvider(1, "codex");
     const compatible = createProvider(2, "claude-auth");
     const session = createSessionStub(
       "claude",
-      [incompatible, compatible],
+      [compatibleViaTranslation, compatible],
       "claude-sonnet-4-20250514"
     );
 
@@ -192,11 +184,31 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
 
     expect(provider?.id).toBe(2);
     expect(provider?.providerType).toBe("claude-auth");
+    expect(
+      context.filteredProviders.find((fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch")
+    ).toBeUndefined();
+  });
 
-    const mismatch = context.filteredProviders.find(
-      (fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch"
+  test("falls back to translation-capable provider when no native provider is available", async () => {
+    const ProxyProviderResolver = await setupResolverMocks();
+
+    const compatibleViaTranslation = createProvider(1, "codex");
+    const session = createSessionStub(
+      "claude",
+      [compatibleViaTranslation],
+      "claude-sonnet-4-20250514"
     );
-    expect(mismatch).toBeDefined();
+
+    const { provider, context } = await (ProxyProviderResolver as any).pickRandomProvider(
+      session,
+      []
+    );
+
+    expect(provider?.id).toBe(1);
+    expect(provider?.providerType).toBe("codex");
+    expect(
+      context.filteredProviders.find((fp: any) => fp.id === 1 && fp.reason === "format_type_mismatch")
+    ).toBeUndefined();
   });
 
   test("gemini format rejects claude provider, selects gemini", async () => {
@@ -247,8 +259,8 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
   test("returns null when no compatible providers exist for response format", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
 
-    const p1 = createProvider(1, "claude");
-    const p2 = createProvider(2, "openai-compatible");
+    const p1 = createProvider(1, "gemini");
+    const p2 = createProvider(2, "gemini-cli");
     const session = createSessionStub("response", [p1, p2], "codex-mini-latest");
 
     const { provider, context } = await (ProxyProviderResolver as any).pickRandomProvider(
@@ -267,10 +279,10 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
   test("multiple incompatible providers are all recorded in filteredProviders", async () => {
     const ProxyProviderResolver = await setupResolverMocks();
 
-    const p1 = createProvider(1, "claude");
+    const p1 = createProvider(1, "gemini");
     const p2 = createProvider(2, "codex");
-    const p3 = createProvider(3, "gemini");
-    const compatible = createProvider(4, "openai-compatible");
+    const p3 = createProvider(3, "gemini-cli");
+    const compatible = createProvider(4, "claude");
     const session = createSessionStub("openai", [p1, p2, p3, compatible], "gpt-4o");
 
     const { provider, context } = await (ProxyProviderResolver as any).pickRandomProvider(
@@ -278,12 +290,12 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
       []
     );
 
-    expect(provider?.id).toBe(4);
+    expect(provider?.id).toBe(2);
 
     const mismatches = context.filteredProviders.filter(
       (fp: any) => fp.reason === "format_type_mismatch"
     );
-    expect(mismatches.length).toBe(3);
-    expect(mismatches.map((m: any) => m.id).sort()).toEqual([1, 2, 3]);
+    expect(mismatches.length).toBe(2);
+    expect(mismatches.map((m: any) => m.id).sort()).toEqual([1, 3]);
   });
 });

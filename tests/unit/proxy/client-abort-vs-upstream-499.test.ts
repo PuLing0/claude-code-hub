@@ -100,6 +100,39 @@ describe("categorizeErrorAsync - 499 source awareness", () => {
     });
     expect(await categorizeErrorAsync(error)).toBe(ErrorCategory.PROVIDER_ERROR);
   });
+
+  it("should categorize upstream 400 invalid_request_error as NON_RETRYABLE_CLIENT_ERROR", async () => {
+    const error = new ProxyError("invalid_request_error: invalid params", 400, {
+      body: '{"type":"error","error":{"type":"invalid_request_error","message":"invalid params"}}',
+      parsed: {
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: "invalid params",
+        },
+      },
+      providerId: 1,
+      providerName: "test-provider",
+    });
+
+    expect(await categorizeErrorAsync(error)).toBe(ErrorCategory.NON_RETRYABLE_CLIENT_ERROR);
+  });
+
+  it("should categorize upstream 422 invalid_request_error as NON_RETRYABLE_CLIENT_ERROR", async () => {
+    const error = new ProxyError("invalid_request_error: missing context", 422, {
+      body: '{"error":{"type":"invalid_request_error","message":"missing context"}}',
+      parsed: {
+        error: {
+          type: "invalid_request_error",
+          message: "missing context",
+        },
+      },
+      providerId: 1,
+      providerName: "test-provider",
+    });
+
+    expect(await categorizeErrorAsync(error)).toBe(ErrorCategory.NON_RETRYABLE_CLIENT_ERROR);
+  });
 });
 
 describe("ProxyError.fromUpstreamResponse - isLocalAbort default", () => {
